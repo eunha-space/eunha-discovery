@@ -34,28 +34,3 @@ jobs:
           PG_BIN: /usr/lib/postgresql/17/bin
           WITHOUT_EUNHA: "1"
         run: ops/test.sh
-
-  # The binary for Apple Silicon, on every push to main, for a deploy to take.
-  release:
-    if: github.event_name == 'push'
-    needs: check
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
-      - run: mise exec -- cargo build --release --locked
-      - name: Links nothing but the system
-        run: |
-          otool -L target/release/eunha-discovery
-          if otool -L target/release/eunha-discovery | tail -n +2 \
-            | grep -Ev '^[[:space:]]+/(usr/lib|System/Library)/'; then
-            echo "::error::eunha-discovery links a library the host may not have"
-            exit 1
-          fi
-      - uses: actions/upload-artifact@v4
-        with:
-          name: eunha-discovery-macos-arm64
-          path: target/release/eunha-discovery
-          if-no-files-found: error
-          retention-days: 30
