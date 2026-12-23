@@ -1,7 +1,3 @@
-# For this directory as a repository of its own: inside eunha space's
-# repository it does not run, and .github/workflows/discovery.yml there builds
-# it instead.
-#
 # GitHub's own runners only. A self-hosted runner on a public repository runs
 # what anyone's pull request asks of it.
 name: CI
