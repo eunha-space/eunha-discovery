@@ -1,8 +1,8 @@
-# eunha discovery
+# Eunha discovery
 
 A discovery provider for the fediverse: a [Fediverse Auxiliary Service
 Provider][spec] (FASP) that servers register with so that their members can
-search for accounts and posts the server has never seen. eunha space runs it for the
+search for accounts and posts the server has never seen. Eunha Space runs it for the
 instances it hosts.
 
 It offers four capabilities, all at version 0.1:
@@ -53,7 +53,7 @@ ever logged. `RUST_LOG=eunha_discovery=debug` logs why each object is refused.
 ## How it works
 
 **Registration.** A server registers itself with `POST /registration`, signed with
-its instance actor's key, as Mastodon does after 5.0.4 and eunha does for a
+its instance actor's key, as Mastodon does after 5.0.4 and Eunha does for a
 provider its configuration declares. The admission policy decides first
 (*src/admission.rs*), so the provider never fetches from a server it does not
 serve. It then reads the actor, checks the signature with its key, and makes an
@@ -98,8 +98,8 @@ recently. For posts, a match is the whole term found in the text, the newest fir
 ops/test.sh
 ```
 
-This starts a PostgreSQL and a Redis of its own, and runs a real eunha against the
-provider: `EUNHA_BIN`, or a build of the eunha checkout at `EUNHA_DIR`, by default
+This starts a PostgreSQL and a Redis of its own, and runs a real Eunha against the
+provider: `EUNHA_BIN`, or a build of the Eunha checkout at `EUNHA_DIR`, by default
 one beside this. With `WITHOUT_EUNHA=1` it leaves that test, and Redis, out. The
 tests make their databases with PostgreSQL 17's builtin locale provider, so they
 need 17 or newer; `PG_BIN` names its programs' directory.
@@ -151,5 +151,5 @@ owner is discoverable but not `indexable` is not found with it.
 ## License
 
 [GNU Affero General Public License, version 3](LICENSE) (`AGPL-3.0-only`), as
-eunha's. Whoever runs a changed copy as a service offers its source to those it
+Eunha's. Whoever runs a changed copy as a service offers its source to those it
 serves.

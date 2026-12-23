@@ -26,7 +26,7 @@ language = "en"
 policy = "allowlist"
 domains = ["social.example"]
 
-# or the instances eunha space hosts, read from its control plane's database.
+# or the instances Eunha Space hosts, read from its control plane's database.
 # [admission]
 # policy = "eunha-space"
 # database_url = "postgresql://discovery_admission:PASSWORD@localhost/eunha_space"

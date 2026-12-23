@@ -1,4 +1,4 @@
-//! What is particular to eunha space: the admission policy that reads its
+//! What is particular to Eunha Space: the admission policy that reads its
 //! control plane's database, and the whole loop with the eunha it runs. Run
 //! with `ops/test.sh`.
 
@@ -19,10 +19,10 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The part of eunha space's control plane the policy reads, with an instance
+/// The part of Eunha Space's control plane the policy reads, with an instance
 /// at each domain, and its URL for the role the provider is given. Only the
 /// columns the role is granted, and one it is not, which holds credentials:
-/// eunha space's own tests check the grants against its real schema.
+/// Eunha Space's own tests check the grants against its real schema.
 async fn control_plane(domains: &[&str]) -> (PgPool, String) {
     let url = new_database("control").await;
     let db = PgPool::connect(&url).await.unwrap();
@@ -237,7 +237,7 @@ vapid_public_key = "{public}"
         .unwrap();
     }
 
-    /// What eunha space's control plane adds to an instance's file.
+    /// What Eunha Space's control plane adds to an instance's file.
     fn declare(&self, provider: &str) {
         let path = self.directory.path().join("config.toml");
         let config = std::fs::read_to_string(&path).unwrap()
@@ -246,7 +246,7 @@ vapid_public_key = "{public}"
 
 [[instance.fasp.providers]]
 base_url = "{provider}"
-name = "eunha space discovery"
+name = "Eunha Space discovery"
 capabilities = ["account_search", "follow_recommendation", "data_sharing", "post_search"]
 "#
             );

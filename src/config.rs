@@ -60,7 +60,7 @@ pub struct PrivacyPolicy {
 pub enum Admission {
     /// The domains listed here.
     Allowlist { domains: Vec<String> },
-    /// The instances eunha space hosts, as its control plane's database has
+    /// The instances Eunha Space hosts, as its control plane's database has
     /// them.
     EunhaSpace { database_url: String },
 }

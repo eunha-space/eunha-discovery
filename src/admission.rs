@@ -1,8 +1,8 @@
 //! Which servers the provider takes registrations from.
 //!
 //! A policy is all the provider knows about who runs it: everything else is
-//! the FASP protocol. [`EunhaSpace`] admits the instances eunha space hosts,
-//! and is the only code here that knows of eunha space's control plane.
+//! the FASP protocol. [`EunhaSpace`] admits the instances Eunha Space hosts,
+//! and is the only code here that knows of Eunha Space's control plane.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -48,7 +48,7 @@ impl Admission for Allowlist {
     }
 }
 
-/// The instances eunha space hosts that are running and federate freely.
+/// The instances Eunha Space hosts that are running and federate freely.
 pub struct EunhaSpace(PgPool);
 
 impl EunhaSpace {
