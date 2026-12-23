@@ -1,0 +1,38 @@
+# Where servers reach the provider, without a trailing slash.
+base_url = "https://discovery.example"
+bind_address = "127.0.0.1:4400"
+database_url = "postgresql://discovery:PASSWORD@localhost/discovery"
+
+name = "Example discovery"
+contact_email = "discovery@example.com"
+
+# One for each language it is published in.
+[[privacy_policy]]
+url = "https://example.com/privacy"
+language = "en"
+
+# A page for people at the base URL, which other servers' administrators find in
+# their logs. One HTML file that loads nothing but /statistics, read at
+# start.
+# landing_page = "index.html"
+# Whether to record totals of what is indexed and let anyone read them, at
+# /statistics. Off unless set, as the privacy policy has to allow it.
+# public_statistics = true
+# Where a day begins in them. UTC unless set.
+# statistics_time_zone = "Asia/Seoul"
+
+# Which servers may register: the domains listed,
+[admission]
+policy = "allowlist"
+domains = ["social.example"]
+
+# or the instances eunha space hosts, read from its control plane's database.
+# [admission]
+# policy = "eunha-space"
+# database_url = "postgresql://discovery_admission:PASSWORD@localhost/eunha_space"
+
+# The defaults.
+[fetch]
+workers = 8
+host_interval_ms = 1000
+allowed_private_networks = []
