@@ -39,6 +39,7 @@ async fn member(provider: &Provider, world: &World, host: &str) -> Server {
         "follow_recommendation",
         "data_sharing",
         "post_search",
+        "post_responses",
     ] {
         server.activate(capability).await;
     }
@@ -172,6 +173,7 @@ async fn answers_only_requests_signed_by_a_registered_server() {
                 {"id": "follow_recommendation", "version": "0.1"},
                 {"id": "data_sharing", "version": "0.1"},
                 {"id": "post_search", "version": "0.1"},
+                {"id": "post_responses", "version": "0.1"},
             ],
             "contactEmail": "discovery@example.com",
         })
@@ -705,6 +707,148 @@ async fn finds_posts_by_what_they_say_while_their_author_lets_them() {
     let off = "/capabilities/post_search/0/activation";
     assert_eq!(one.call("DELETE", off, Value::Null).await.status, 204);
     assert_eq!(one.call("GET", path, Value::Null).await.status, 403);
+}
+
+#[tokio::test]
+#[ignore = "needs PostgreSQL; use ops/test.sh"]
+async fn says_what_answers_a_post_while_its_author_lets_it() {
+    let (world, provider) = start(false).await;
+    let one = member(&provider, &world, "one.example").await;
+    let far = world.actor("far.example", "alice", json!({}));
+    let web = world.actor("web.example", "bob", json!({}));
+    let quiet = world.actor("far.example", "quiet", json!({"indexable": false}));
+    // Not indexed itself: its author never asked to be.
+    let post = "https://evil.example/notes/1";
+    let at = |minute: u32| format!("2026-12-01T00:{minute:02}:00Z");
+    let reply = |author: &str, id: &str, to: &str, minute: u32, more: Value| {
+        let mut note = json!({"inReplyTo": to, "published": at(minute)});
+        note.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        world.note(author, id, "ko", note)
+    };
+    let repost = |author: &str, id: &str, to: Value, minute: u32| {
+        world.put(json!({
+            "id": format!("{author}/statuses/{id}/activity"), "type": "Announce",
+            "actor": author, "to": to, "published": at(minute), "object": post,
+        }))
+    };
+    let public = json!(["https://www.w3.org/ns/activitystreams#Public"]);
+    let followers = json!([format!("{far}/followers")]);
+
+    let first = reply(&far, "1", post, 1, json!({}));
+    let below = reply(&web, "2", &first, 3, json!({}));
+    let second = reply(&web, "3", post, 2, json!({}));
+    let hidden = reply(&quiet, "4", post, 1, json!({}));
+    let private = reply(&far, "5", post, 1, json!({"to": followers}));
+    let elsewhere = reply(&far, "6", "https://evil.example/notes/2", 1, json!({}));
+    let old = repost(&far, "7", public.clone(), 1);
+    let new = repost(&web, "8", public.clone(), 2);
+    let quietly = repost(&quiet, "9", public.clone(), 3);
+    let privately = repost(&far, "10", followers.clone(), 3);
+    let index = async |uris: &[&String]| {
+        let uris: Vec<&str> = uris.iter().map(|uri| uri.as_str()).collect();
+        one.announce("content", "new", &uris).await;
+        eventually("they are looked at", 40, || async {
+            sqlx::raw_sql("UPDATE fetch_queue SET due_at = now()")
+                .execute(provider.db())
+                .await
+                .unwrap();
+            provider.drain().await;
+            provider.count("fetch_queue").await == 0
+        })
+        .await;
+    };
+    index(&[
+        &first, &below, &second, &hidden, &private, &elsewhere, &old, &new, &quietly, &privately,
+    ])
+    .await;
+
+    let path = |kind: &str, more: &str| {
+        let uri: String = url::form_urlencoded::byte_serialize(post.as_bytes()).collect();
+        format!("/post_responses/v0/{kind}?uri={uri}{more}")
+    };
+    let ask = async |kind: &str| {
+        let answer = one.call("GET", &path(kind, ""), Value::Null).await;
+        assert_eq!(answer.status, 200);
+        serde_json::from_value::<Vec<String>>(answer.body).unwrap()
+    };
+    assert_eq!(
+        ask("replies").await,
+        [first.clone(), second.clone(), below.clone()]
+    );
+    assert_eq!(ask("reposts").await, [new.clone(), old.clone()]);
+    // Known already: not fetched again for being announced again.
+    let fetched = world.hits(&old);
+    index(&[&old]).await;
+    assert_eq!(world.hits(&old), fetched);
+
+    let page = one
+        .call("GET", &path("replies", "&limit=1&offset=1"), Value::Null)
+        .await;
+    assert_eq!(page.body, json!([second]));
+    let next = page.headers["link"].to_str().unwrap();
+    assert!(next.contains("/post_responses/v0/replies?uri=https"));
+    assert!(next.contains("offset=2"), "{next}");
+    let last = one
+        .call("GET", &path("replies", "&limit=1&offset=2"), Value::Null)
+        .await;
+    assert_eq!(last.body, json!([below]));
+    assert!(!last.headers.contains_key("link"));
+    for bad in ["", "?uri=", "?uri=x&limit=0", "?uri=x&offset=-1"] {
+        let path = format!("/post_responses/v0/replies{bad}");
+        assert_eq!(one.call("GET", &path, Value::Null).await.status, 422);
+    }
+
+    // Undone, and deleted, with what hangs below it.
+    one.announce("content", "delete", &[&new, &first]).await;
+    assert_eq!(ask("reposts").await, [old.clone()]);
+    assert_eq!(ask("replies").await, [second.clone()]);
+    // Two posts that say they answer each other are no endless thread.
+    reply(&web, "3", &below, 2, json!({}));
+    reply(&web, "2", &second, 3, json!({}));
+    sqlx::raw_sql("UPDATE posts SET checked_at = now() - interval '1 hour'")
+        .execute(provider.db())
+        .await
+        .unwrap();
+    one.announce("content", "update", &[&second, &below]).await;
+    provider.drain().await;
+    assert!(ask("replies").await.is_empty());
+    let circle: String = url::form_urlencoded::byte_serialize(second.as_bytes()).collect();
+    let answer = one
+        .call(
+            "GET",
+            &format!("/post_responses/v0/replies?uri={circle}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(answer.body, json!([below]));
+
+    // Looked at again within a week, and not shown when nobody could.
+    sqlx::raw_sql("UPDATE reposts SET checked_at = now() - interval '7 days'")
+        .execute(provider.db())
+        .await
+        .unwrap();
+    assert!(ask("reposts").await.is_empty(), "nobody confirmed it");
+    queue::maintain(provider.db()).await.unwrap();
+    provider.drain().await;
+    assert_eq!(world.hits(&old), fetched + 1);
+    assert_eq!(ask("reposts").await, [old.clone()]);
+
+    // The author no longer lets their posts be searched.
+    world.actor("far.example", "alice", json!({"indexable": false}));
+    sqlx::raw_sql("UPDATE accounts SET checked_at = now() - interval '1 hour'")
+        .execute(provider.db())
+        .await
+        .unwrap();
+    one.announce("account", "update", &[&far]).await;
+    provider.drain().await;
+    assert_eq!(provider.count("reposts").await, 0);
+
+    let off = "/capabilities/post_responses/0/activation";
+    assert_eq!(one.call("DELETE", off, Value::Null).await.status, 204);
+    let refused = one.call("GET", &path("replies", ""), Value::Null).await;
+    assert_eq!(refused.status, 403);
 }
 
 #[tokio::test]

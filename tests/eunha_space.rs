@@ -247,7 +247,7 @@ vapid_public_key = "{public}"
 [[instance.fasp.providers]]
 base_url = "{provider}"
 name = "Eunha Space discovery"
-capabilities = ["account_search", "follow_recommendation", "data_sharing", "post_search"]
+capabilities = ["account_search", "follow_recommendation", "data_sharing", "post_search", "post_responses"]
 "#
             );
         std::fs::write(path, config).unwrap();
@@ -404,7 +404,7 @@ async fn a_real_eunha_shares_searches_and_withdraws() {
     let (uri, name) = found.remove(0);
     assert!(uri.starts_with(&format!("https://{domain}/")), "{uri}");
     assert_eq!(name, "은하 정원사");
-    assert_eq!(provider.count("server_capabilities").await, 4);
+    assert_eq!(provider.count("server_capabilities").await, 5);
     assert_eq!(provider.count("subscriptions").await, 2);
 
     // Searching as eunha does, with its key, and checking the answer with
@@ -474,6 +474,38 @@ async fn a_real_eunha_shares_searches_and_withdraws() {
     eventually("eunha searches the provider for posts", 30, || async {
         let answered = provider.answered.lock().unwrap();
         answered.contains(&("/fasp/post_search/v0/search".to_owned(), 200))
+    })
+    .await;
+
+    // A reply and a boost, each read from eunha as its own document, and
+    // what the provider then says of the post.
+    let made = eunha
+        .api(
+            "GET",
+            "/api/v1/timelines/public?local=true",
+            &alice,
+            Value::Null,
+        )
+        .await;
+    let id = made[0]["id"].as_str().unwrap().to_owned();
+    let reply = json!({"status": "대답", "visibility": "public", "in_reply_to_id": id});
+    eunha.api("POST", "/api/v1/statuses", &alice, reply).await;
+    let boost = format!("/api/v1/statuses/{id}/reblog");
+    eunha.api("POST", &boost, &alice, json!({})).await;
+    eventually("the reply and the boost are indexed", 60, || async {
+        provider.count("posts").await == 2 && provider.count("reposts").await == 1
+    })
+    .await;
+    let uri_of_post: String = url::form_urlencoded::byte_serialize(posts[0].as_bytes()).collect();
+    for (kind, found) in [("replies", 1), ("reposts", 1)] {
+        let path = format!("/post_responses/v0/{kind}?uri={uri_of_post}");
+        let answer = server.call("GET", &path, Value::Null).await;
+        assert_eq!(answer.body.as_array().unwrap().len(), found, "{kind}");
+    }
+    let unboost = format!("/api/v1/statuses/{id}/unreblog");
+    eunha.api("POST", &unboost, &alice, json!({})).await;
+    eventually("the boost is forgotten", 60, || async {
+        provider.count("reposts").await == 0
     })
     .await;
 

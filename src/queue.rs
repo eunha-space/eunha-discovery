@@ -12,7 +12,7 @@ use crate::outbound::{Fetched, host_of};
 /// After how many failures an object is given up on, and its entry removed:
 /// with the waits between them, some two days.
 const MAX_ATTEMPTS: i32 = 8;
-/// How long posts are kept, from when they were published.
+/// How long posts and reposts are kept, from when they were published.
 pub const POST_WINDOW_DAYS: i32 = 365;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,6 +61,7 @@ pub async fn discover(app: &App, uris: &[String], priority: Priority) -> anyhow:
          SELECT u.uri, u.host, $3 FROM unnest($1::text[], $2::text[]) u(uri, host)
           WHERE NOT EXISTS (SELECT 1 FROM accounts a WHERE a.uri = u.uri)
             AND NOT EXISTS (SELECT 1 FROM posts p WHERE p.uri = u.uri)
+            AND NOT EXISTS (SELECT 1 FROM reposts r WHERE r.uri = u.uri)
           ORDER BY u.uri
          ON CONFLICT (uri) DO UPDATE
             SET priority = LEAST(fetch_queue.priority, EXCLUDED.priority)",
@@ -84,11 +85,13 @@ pub async fn changed(app: &App, uris: &[String]) -> anyhow::Result<()> {
     know_hosts(&mut tx, &hosts).await?;
     sqlx::query(
         "INSERT INTO fetch_queue (uri, host, priority, due_at)
-         SELECT u.uri, u.host, 0, GREATEST(now(), COALESCE(a.checked_at, p.checked_at)
+         SELECT u.uri, u.host, 0, GREATEST(now(), COALESCE(a.checked_at, p.checked_at,
+                                                           r.checked_at)
                                                   + interval '10 seconds')
            FROM unnest($1::text[], $2::text[]) u(uri, host)
            LEFT JOIN accounts a ON a.uri = u.uri
            LEFT JOIN posts p ON p.uri = u.uri
+           LEFT JOIN reposts r ON r.uri = u.uri
           ORDER BY u.uri
          ON CONFLICT (uri) DO UPDATE
             SET priority = 0, due_at = EXCLUDED.due_at, attempts = 0,
@@ -112,10 +115,12 @@ pub async fn deleted(app: &App, uris: &[String], announced_by: &str) -> anyhow::
         .bind(&uris)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM posts WHERE uri = ANY($1)")
-        .bind(&uris)
-        .execute(&mut *tx)
-        .await?;
+    for forget in [
+        "DELETE FROM posts WHERE uri = ANY($1)",
+        "DELETE FROM reposts WHERE uri = ANY($1)",
+    ] {
+        sqlx::query(forget).bind(&uris).execute(&mut *tx).await?;
+    }
     let gone: Vec<(String, String)> =
         sqlx::query_as("DELETE FROM accounts WHERE uri = ANY($1) RETURNING uri, host")
             .bind(&uris)
@@ -290,18 +295,23 @@ async fn learn_handle_domain(app: &App, claim: &Claim, username: &str) -> anyhow
 }
 
 async fn store(app: &App, claim: &Claim, object: Object) -> anyhow::Result<()> {
-    if let Object::Post(post) = &object {
+    let author = match &object {
+        Object::Post(post) => Some(&post.author),
+        Object::Repost(repost) => Some(&repost.author),
+        Object::Account(_) | Object::Refused(_) => None,
+    };
+    if let Some(author) = author {
         let author_known: bool =
             sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM accounts WHERE uri = $1)")
-                .bind(&post.author)
+                .bind(author)
                 .fetch_one(&app.db)
                 .await?;
         if !author_known && claim.awaits.is_none() {
-            discover(app, std::slice::from_ref(&post.author), Priority::New).await?;
+            discover(app, std::slice::from_ref(author), Priority::New).await?;
             sqlx::query("UPDATE fetch_queue SET awaits = $3 WHERE uri = $1 AND generation = $2")
                 .bind(&claim.uri)
                 .bind(claim.generation)
-                .bind(&post.author)
+                .bind(author)
                 .execute(&app.db)
                 .await?;
             postpone(&app.db, claim, Duration::from_secs(5), claim.attempts).await?;
@@ -331,6 +341,7 @@ async fn settle(db: &PgPool, claim: &Claim, object: Option<Object>) -> anyhow::R
     }
     let mut keep_account = false;
     let mut keep_post = false;
+    let mut keep_repost = false;
     match object {
         Some(Object::Account(account)) => {
             keep_account = true;
@@ -351,23 +362,26 @@ async fn settle(db: &PgPool, claim: &Claim, object: Option<Object>) -> anyhow::R
             .fetch_one(&mut *tx)
             .await?;
             if !account.indexable {
-                sqlx::query("DELETE FROM posts WHERE account_id = $1")
-                    .bind(id)
-                    .execute(&mut *tx)
-                    .await?;
+                for forget in [
+                    "DELETE FROM posts WHERE account_id = $1",
+                    "DELETE FROM reposts WHERE account_id = $1",
+                ] {
+                    sqlx::query(forget).bind(id).execute(&mut *tx).await?;
+                }
             }
         }
         Some(Object::Post(post)) => {
             // Locked, so that the author cannot withdraw in between.
             keep_post = sqlx::query(
-                "INSERT INTO posts (uri, account_id, language, published_at, text_key)
-                 SELECT $1, a.id, $3::text, $4::timestamptz, lower(normalize($6::text, NFKC)) FROM accounts a
+                "INSERT INTO posts (uri, account_id, language, published_at, text_key, in_reply_to)
+                 SELECT $1, a.id, $3::text, $4::timestamptz, lower(normalize($6::text, NFKC)), $7::text
+                   FROM accounts a
                   WHERE a.uri = $2 AND a.indexable AND $4 > now() - make_interval(days => $5)
                     FOR SHARE
                  ON CONFLICT (uri) DO UPDATE
                     SET account_id = EXCLUDED.account_id, language = EXCLUDED.language,
                         published_at = EXCLUDED.published_at, text_key = EXCLUDED.text_key,
-                        checked_at = now()",
+                        in_reply_to = EXCLUDED.in_reply_to, checked_at = now()",
             )
             .bind(&claim.uri)
             .bind(&post.author)
@@ -375,6 +389,27 @@ async fn settle(db: &PgPool, claim: &Claim, object: Option<Object>) -> anyhow::R
             .bind(post.published)
             .bind(POST_WINDOW_DAYS)
             .bind(&post.text)
+            .bind(&post.in_reply_to)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+                == 1;
+        }
+        Some(Object::Repost(repost)) => {
+            keep_repost = sqlx::query(
+                "INSERT INTO reposts (uri, account_id, post_uri, published_at)
+                 SELECT $1, a.id, $3::text, $4::timestamptz FROM accounts a
+                  WHERE a.uri = $2 AND a.indexable AND $4 > now() - make_interval(days => $5)
+                    FOR SHARE
+                 ON CONFLICT (uri) DO UPDATE
+                    SET account_id = EXCLUDED.account_id, post_uri = EXCLUDED.post_uri,
+                        published_at = EXCLUDED.published_at, checked_at = now()",
+            )
+            .bind(&claim.uri)
+            .bind(&repost.author)
+            .bind(&repost.post)
+            .bind(repost.published)
+            .bind(POST_WINDOW_DAYS)
             .execute(&mut *tx)
             .await?
             .rows_affected()
@@ -390,6 +425,12 @@ async fn settle(db: &PgPool, claim: &Claim, object: Option<Object>) -> anyhow::R
     }
     if !keep_post {
         sqlx::query("DELETE FROM posts WHERE uri = $1")
+            .bind(&claim.uri)
+            .execute(&mut *tx)
+            .await?;
+    }
+    if !keep_repost {
+        sqlx::query("DELETE FROM reposts WHERE uri = $1")
             .bind(&claim.uri)
             .execute(&mut *tx)
             .await?;
@@ -436,13 +477,18 @@ async fn retreat(db: &PgPool, claim: &Claim, after: Option<Duration>) -> anyhow:
 }
 
 /// Queues what was last checked six days ago for another look, so that
-/// nothing goes a week without one, and drops the posts that are past their
-/// time.
+/// nothing goes a week without one, and drops the posts and reposts that are
+/// past their time.
 pub async fn maintain(db: &PgPool) -> anyhow::Result<()> {
-    sqlx::query("DELETE FROM posts WHERE published_at < now() - make_interval(days => $1)")
-        .bind(POST_WINDOW_DAYS)
-        .execute(db)
-        .await?;
+    for expire in [
+        "DELETE FROM posts WHERE published_at < now() - make_interval(days => $1)",
+        "DELETE FROM reposts WHERE published_at < now() - make_interval(days => $1)",
+    ] {
+        sqlx::query(expire)
+            .bind(POST_WINDOW_DAYS)
+            .execute(db)
+            .await?;
+    }
     sqlx::query(
         "WITH stale AS (
             (SELECT uri, host, checked_at FROM accounts
@@ -454,6 +500,11 @@ pub async fn maintain(db: &PgPool) -> anyhow::Result<()> {
               WHERE p.checked_at < now() - interval '6 days'
                 AND NOT EXISTS (SELECT 1 FROM fetch_queue q WHERE q.uri = p.uri)
               ORDER BY p.checked_at LIMIT 5000)
+            UNION ALL
+            (SELECT r.uri, a.host, r.checked_at FROM reposts r JOIN accounts a ON a.id = r.account_id
+              WHERE r.checked_at < now() - interval '6 days'
+                AND NOT EXISTS (SELECT 1 FROM fetch_queue q WHERE q.uri = r.uri)
+              ORDER BY r.checked_at LIMIT 5000)
          ), known AS (
             INSERT INTO hosts (host) SELECT DISTINCT host FROM stale ORDER BY host
             ON CONFLICT DO NOTHING

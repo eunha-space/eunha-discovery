@@ -13,6 +13,7 @@ pub mod limit;
 pub mod object;
 pub mod outbound;
 pub mod queue;
+pub mod responses;
 pub mod search;
 pub mod servers;
 pub mod signing;
@@ -40,6 +41,8 @@ pub struct App {
     pub statistics: tokio::sync::Mutex<Option<(Instant, serde_json::Value)>>,
     /// Searches, by server.
     pub searches: limit::Limiter,
+    /// Questions of what answers a post, by server.
+    pub lookups: limit::Limiter,
     /// Registrations, by domain: each has the provider fetch an actor before
     /// it knows who is asking.
     pub registrations: limit::Limiter,
@@ -91,6 +94,7 @@ impl App {
             landing_page,
             statistics: Default::default(),
             searches: limit::Limiter::new(60, 10.0),
+            lookups: limit::Limiter::new(60, 10.0),
             registrations: limit::Limiter::new(10, 0.1),
         }))
     }

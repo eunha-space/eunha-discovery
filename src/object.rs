@@ -1,5 +1,5 @@
-//! What a fetched document is to the provider: an account or a post that may
-//! be indexed, or nothing it may keep.
+//! What a fetched document is to the provider: an account, a post or a repost
+//! that may be indexed, or nothing it may keep.
 
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -10,6 +10,7 @@ use url::Url;
 pub enum Object {
     Account(Account),
     Post(Post),
+    Repost(Repost),
     /// Nothing that may be indexed, and why.
     Refused(&'static str),
 }
@@ -28,6 +29,16 @@ pub struct Post {
     pub published: OffsetDateTime,
     /// What it says, without markup: its title, content warning and content.
     pub text: String,
+    /// The URI of the post it replies to.
+    pub in_reply_to: Option<String>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Repost {
+    pub author: String,
+    /// The URI of what is reposted.
+    pub post: String,
+    pub published: OffsetDateTime,
 }
 
 const ACTORS: [&str; 5] = ["Person", "Service", "Group", "Organization", "Application"];
@@ -47,8 +58,10 @@ pub fn read(document: &Value) -> Object {
         read_account(document)
     } else if is(&POSTS) {
         read_post(document)
+    } else if is(&["Announce"]) {
+        read_repost(document)
     } else {
-        Object::Refused("neither an account nor a post")
+        Object::Refused("neither an account, a post nor a repost")
     }
 }
 
@@ -74,43 +87,14 @@ fn read_account(document: &Value) -> Object {
 }
 
 fn read_post(document: &Value) -> Object {
-    if !contains(
-        &document["to"],
-        &[
-            "https://www.w3.org/ns/activitystreams#Public",
-            "as:Public",
-            "Public",
-        ],
-    ) {
-        return Object::Refused("not public");
-    }
-    let author = [&document["attributedTo"], &document["attributedTo"]["id"]]
-        .into_iter()
-        .find_map(Value::as_str)
-        .or_else(|| {
-            document["attributedTo"]
-                .as_array()?
-                .iter()
-                .find_map(Value::as_str)
-        });
-    let origin = |iri: &str| Url::parse(iri).ok().map(|url| url.origin());
-    let Some(author) = author else {
-        return Object::Refused("no author");
-    };
-    // Its server cannot say what someone elsewhere wrote.
-    if origin(author).is_none() || origin(author) != document["id"].as_str().and_then(origin) {
-        return Object::Refused("by an author elsewhere");
-    }
-    let Some(published) = document["published"]
-        .as_str()
-        .and_then(|p| OffsetDateTime::parse(p, &Rfc3339).ok())
-    else {
-        return Object::Refused("no date");
+    let (author, published) = match by_whom_and_when(document, "attributedTo") {
+        Ok(found) => found,
+        Err(why) => return Object::Refused(why),
     };
     Object::Post(Post {
-        author: author.to_owned(),
+        author,
         language: language(document),
-        published: published.min(OffsetDateTime::now_utc()),
+        published,
         text: ["name", "summary", "content"]
             .into_iter()
             .filter_map(|property| document[property].as_str())
@@ -121,7 +105,72 @@ fn read_post(document: &Value) -> Object {
             .chars()
             .take(MAX_TEXT)
             .collect(),
+        in_reply_to: reference(&document["inReplyTo"]),
     })
+}
+
+fn read_repost(document: &Value) -> Object {
+    let (author, published) = match by_whom_and_when(document, "actor") {
+        Ok(found) => found,
+        Err(why) => return Object::Refused(why),
+    };
+    match reference(&document["object"]) {
+        Some(post) => Object::Repost(Repost {
+            author,
+            post,
+            published,
+        }),
+        None => Object::Refused("a repost of nothing"),
+    }
+}
+
+/// Who made something addressed to the public, as its property `by` says, and
+/// when; or why it may not be kept.
+fn by_whom_and_when(document: &Value, by: &str) -> Result<(String, OffsetDateTime), &'static str> {
+    if !contains(
+        &document["to"],
+        &[
+            "https://www.w3.org/ns/activitystreams#Public",
+            "as:Public",
+            "Public",
+        ],
+    ) {
+        return Err("not public");
+    }
+    let author = id(&document[by]);
+    let origin = |iri: &str| Url::parse(iri).ok().map(|url| url.origin());
+    let Some(author) = author else {
+        return Err("no author");
+    };
+    // Its server cannot say what someone elsewhere wrote.
+    if origin(author).is_none() || origin(author) != document["id"].as_str().and_then(origin) {
+        return Err("by an author elsewhere");
+    }
+    let Some(published) = document["published"]
+        .as_str()
+        .and_then(|p| OffsetDateTime::parse(p, &Rfc3339).ok())
+    else {
+        return Err("no date");
+    };
+    Ok((author.to_owned(), published.min(OffsetDateTime::now_utc())))
+}
+
+/// The one thing a property names, by its URI or as an object; the first URI,
+/// of several.
+fn id(property: &Value) -> Option<&str> {
+    property
+        .as_str()
+        .or_else(|| property["id"].as_str())
+        .or_else(|| property.as_array()?.iter().find_map(Value::as_str))
+}
+
+/// The post a property names, if it is one that can be asked about.
+fn reference(property: &Value) -> Option<String> {
+    let uri = id(property)?;
+    let usable = uri.len() <= 2048
+        && !uri.contains(|c: char| c.is_control() || c == ' ')
+        && Url::parse(uri).is_ok_and(|url| ["http", "https"].contains(&url.scheme()));
+    usable.then(|| uri.to_owned())
 }
 
 /// How much of a post can be searched, in characters.
@@ -331,12 +380,55 @@ mod tests {
     }
 
     #[test]
-    fn a_boost_or_a_tombstone_is_nothing_to_keep() {
-        for kind in ["Announce", "Tombstone"] {
-            assert!(matches!(
-                read(&json!({"id": "https://a.example/1", "type": kind})),
-                Object::Refused(_)
-            ));
+    fn a_reply_says_what_it_answers() {
+        let answers = |to: Value| {
+            let mut reply = note();
+            reply["inReplyTo"] = to;
+            let Object::Post(post) = read(&reply) else {
+                panic!("refused a public post")
+            };
+            post.in_reply_to
+        };
+        let post = "https://b.example/notes/9";
+        for to in [json!(post), json!({"id": post}), json!([post])] {
+            assert_eq!(answers(to).as_deref(), Some(post));
         }
+        for to in [json!(null), json!(""), json!("tag:b"), json!("ftp://b/1")] {
+            assert_eq!(answers(to), None);
+        }
+    }
+
+    #[test]
+    fn a_repost_has_to_be_public_and_its_authors_own() {
+        let announce = json!({
+            "id": "https://a.example/notes/2/activity", "type": "Announce",
+            "actor": "https://a.example/users/eunha",
+            "to": ["https://www.w3.org/ns/activitystreams#Public"],
+            "published": "2026-12-01T00:00:00Z",
+            "object": "https://b.example/notes/9",
+        });
+        let Object::Repost(repost) = read(&announce) else {
+            panic!("refused a public repost")
+        };
+        assert_eq!(repost.author, "https://a.example/users/eunha");
+        assert_eq!(repost.post, "https://b.example/notes/9");
+        for (key, value) in [
+            ("to", json!(["https://a.example/users/eunha/followers"])),
+            ("actor", json!("https://b.example/users/x")),
+            ("object", json!(null)),
+            ("published", json!(null)),
+        ] {
+            let mut other = announce.clone();
+            other[key] = value;
+            assert!(matches!(read(&other), Object::Refused(_)), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_tombstone_is_nothing_to_keep() {
+        assert!(matches!(
+            read(&json!({"id": "https://a.example/1", "type": "Tombstone"})),
+            Object::Refused(_)
+        ));
     }
 }

@@ -5,7 +5,7 @@ Provider][spec] (FASP) that servers register with so that their members can
 search for accounts and posts the server has never seen. Eunha Space runs it for the
 instances it hosts.
 
-It offers four capabilities, all at version 0.1:
+It offers five capabilities, all at version 0.1:
 
 - `data_sharing`: it subscribes to the accounts and posts a server hears of, asks
   for those it already has, and fetches each from its origin.
@@ -13,6 +13,8 @@ It offers four capabilities, all at version 0.1:
 - `follow_recommendation`: it answers, with nobody yet.
 - `post_search`: it searches the posts it has indexed. The specifications have no
   such capability: this one is described in [post_search.md](post_search.md).
+- `post_responses`: it says which public posts reply to or repost a post. This one is
+  its own as well: see [post_responses.md](post_responses.md).
 
 [spec]: https://github.com/mastodon/fediverse_auxiliary_service_provider_specifications
 
@@ -64,7 +66,8 @@ Ed25519 key for that server alone. A new policy is an implementation of
 `discoverable: true`, and a flag that is missing is a no. The specification has a
 post's author be `indexable`; here the author has to be discoverable too. Of a post,
 its text is stored without markup and folded for searching, for a year from when
-it was published; of an account, only its names.
+it was published, and the URI of the post it replies to; of a repost, whose it is,
+when, and the URI of what it reposts, for as long; of an account, only its names.
 
 **Fetching.** Each URI is queued once, however many servers announce it, and
 fetched from its origin, which alone can vouch for it. Changes go first, as one
@@ -83,6 +86,7 @@ believes it once that domain says the same. It asks about one account and takes
 the answer for all of the host's.
 
 **Limits.** A server may search 60 times at once and 10 times a second after that,
+ask as often again what answers a post,
 and a domain may register 10 times at once and then every 10 seconds. Beyond that
 the answer is 429 with `Retry-After`. Announcements are never refused, since one
 may withdraw consent.
@@ -91,6 +95,11 @@ may withdraw consent.
 word of one. Exact matches come first, then those that begin with the term, then
 those that contain it, then the merely similar; among equals, whoever posted most
 recently. For posts, a match is the whole term found in the text, the newest first.
+
+**Responses.** What replies to a post is followed down through the replies that are
+indexed, 100 deep and 5,000 posts at most. A post indexed before the provider kept
+what it replies to says so once it is looked at again, within a week, and a server's
+backfill has no reposts in it, so only reposts made since are known.
 
 ## Tests
 
@@ -142,6 +151,9 @@ are in *tests/provider.rs* unless another file is named.
 | A `Link` to the next page when there are more results | `searches_by_relevance_in_any_script` |
 | **Post search** (*post_search.md*) | |
 | Posts that say the term, the newest first, while their author lets posts be searched | `finds_posts_by_what_they_say_while_their_author_lets_them` |
+| **Post responses** (*post_responses.md*) | |
+| Public replies, replies to those, and reposts, while their author lets posts be searched and they are not deleted | `says_what_answers_a_post_while_its_author_lets_it` |
+| `uri` is required, or 422; a `Link` to the next page when there are more | `says_what_answers_a_post_while_its_author_lets_it` |
 | **Follow recommendation** | |
 | `accountUri` is required, or 422; otherwise 200 with an array | `searches_by_relevance_in_any_script` |
 

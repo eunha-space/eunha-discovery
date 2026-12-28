@@ -18,15 +18,17 @@ use uuid::Uuid;
 
 use crate::outbound::{Fetched, host_of};
 use crate::servers::{Server, remote_id};
-use crate::{App, queue, search, signing, statistics};
+use crate::{App, queue, responses, search, signing, statistics};
 
 /// The capabilities offered, all at version 0.1.
-/// `post_search` is this provider's own: the specifications have none.
-const CAPABILITIES: [&str; 4] = [
+/// `post_search` and `post_responses` are this provider's own: the
+/// specifications have neither.
+const CAPABILITIES: [&str; 5] = [
     "account_search",
     "follow_recommendation",
     "data_sharing",
     "post_search",
+    "post_responses",
 ];
 const MAX_RESULTS: i64 = 100;
 
@@ -45,6 +47,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/data_sharing/v0/announcements", post(announce))
         .route("/account_search/v0/search", get(search_accounts))
         .route("/post_search/v0/search", get(search_posts))
+        .route("/post_responses/v0/replies", get(find_replies))
+        .route("/post_responses/v0/reposts", get(find_reposts))
         .route("/follow_recommendation/v0/accounts", get(recommend))
         .route("/actor", get(actor))
         .route("/inbox", post(inbox))
@@ -506,39 +510,117 @@ async fn search(app: &App, server: &Server, capability: &str, params: SearchPara
     let Some(term) = params.term.filter(|t| !t.trim().is_empty()) else {
         return signed(server, StatusCode::UNPROCESSABLE_ENTITY, None);
     };
+    let Some((limit, offset)) = page(params.limit, params.offset) else {
+        return signed(server, StatusCode::UNPROCESSABLE_ENTITY, None);
+    };
+    let language = params.language.filter(|l| !l.is_empty());
+    let language_range = language.as_deref();
+    let found = match capability {
+        "post_search" => search::posts(&app.db, &term, language_range, limit + 1, offset).await?,
+        _ => search::accounts(&app.db, &term, language_range, limit + 1, offset).await?,
+    };
+    let mut asked = vec![("term", term.as_str())];
+    asked.extend(language_range.map(|language| ("language", language)));
+    let path = format!("{capability}/v0/search");
+    one_page(app, server, &path, &asked, found, limit, offset)
+}
+
+/// How many results are wanted, and after how many; `None` when that is not
+/// to be understood.
+fn page(limit: Option<String>, offset: Option<String>) -> Option<(i64, i64)> {
     let number = |value: Option<String>, least: i64, default: i64| match value {
         None => Some(default),
         Some(value) => value.parse::<i64>().ok().filter(|n| *n >= least),
     };
-    let (Some(limit), Some(offset)) = (number(params.limit, 1, 20), number(params.offset, 0, 0))
-    else {
-        return signed(server, StatusCode::UNPROCESSABLE_ENTITY, None);
-    };
-    let limit = limit.min(MAX_RESULTS);
-    let language = params.language.filter(|l| !l.is_empty());
-    // One more than asked for tells whether there is a next page.
-    let language_range = language.as_deref();
-    let mut found = match capability {
-        "post_search" => search::posts(&app.db, &term, language_range, limit + 1, offset).await?,
-        _ => search::accounts(&app.db, &term, language_range, limit + 1, offset).await?,
-    };
+    Some((
+        number(limit, 1, 20)?.min(MAX_RESULTS),
+        number(offset, 0, 0)?,
+    ))
+}
+
+/// The page of `found` after `offset`, and where the next one is. One more
+/// than `limit` was looked for, which tells whether there is one.
+fn one_page(
+    app: &App,
+    server: &Server,
+    path: &str,
+    asked: &[(&str, &str)],
+    mut found: Vec<String>,
+    limit: i64,
+    offset: i64,
+) -> Answer {
     let more = found.len() as i64 > limit;
     found.truncate(limit as usize);
     let mut response = signed(server, StatusCode::OK, Some(&json!(found)))?;
     if more {
-        let mut next = Url::parse(&format!("{}/{capability}/v0/search", app.config.base_url))?;
+        let mut next = Url::parse(&format!("{}/{path}", app.config.base_url))?;
         next.query_pairs_mut()
-            .append_pair("term", &term)
+            .extend_pairs(asked)
             .append_pair("limit", &limit.to_string())
-            .append_pair("offset", &(offset + limit).to_string());
-        if let Some(language) = &language {
-            next.query_pairs_mut().append_pair("language", language);
-        }
+            .append_pair("offset", &offset.saturating_add(limit).to_string());
         response
             .headers_mut()
             .insert("link", format!("<{next}>; rel=\"next\"").parse()?);
     }
     Ok(response)
+}
+
+#[derive(Deserialize)]
+struct ResponseParams {
+    uri: Option<String>,
+    limit: Option<String>,
+    offset: Option<String>,
+}
+
+/// `GET /post_responses/v0/replies`.
+async fn find_replies(
+    State(app): Shared,
+    method: Method,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    Query(params): Query<ResponseParams>,
+    body: Bytes,
+) -> Answer {
+    let server = authenticated!(&app, &method, &uri, &headers, &body);
+    find_responses(&app, &server, "replies", params).await
+}
+
+/// `GET /post_responses/v0/reposts`.
+async fn find_reposts(
+    State(app): Shared,
+    method: Method,
+    uri: OriginalUri,
+    headers: HeaderMap,
+    Query(params): Query<ResponseParams>,
+    body: Bytes,
+) -> Answer {
+    let server = authenticated!(&app, &method, &uri, &headers, &body);
+    find_responses(&app, &server, "reposts", params).await
+}
+
+/// Answers what replies to or reposts a post. Which post was asked about is
+/// neither logged nor kept.
+async fn find_responses(app: &App, server: &Server, kind: &str, params: ResponseParams) -> Answer {
+    if !server.enabled(&app.db, "post_responses").await? {
+        return signed(server, StatusCode::FORBIDDEN, None);
+    }
+    if let Err(wait) = app.lookups.take(&server.id.to_string(), Instant::now()) {
+        tracing::warn!(domain = server.domain, "asks about posts too often");
+        let refusal = signed(server, StatusCode::TOO_MANY_REQUESTS, None)?;
+        return Ok(wait_for(refusal, wait));
+    }
+    let post = params
+        .uri
+        .filter(|uri| !uri.is_empty() && !uri.contains('\0'));
+    let (Some(post), Some((limit, offset))) = (post, page(params.limit, params.offset)) else {
+        return signed(server, StatusCode::UNPROCESSABLE_ENTITY, None);
+    };
+    let found = match kind {
+        "replies" => responses::replies(&app.db, &post, limit + 1, offset).await?,
+        _ => responses::reposts(&app.db, &post, limit + 1, offset).await?,
+    };
+    let path = format!("post_responses/v0/{kind}");
+    one_page(app, server, &path, &[("uri", &post)], found, limit, offset)
 }
 
 #[derive(Deserialize)]
