@@ -98,8 +98,9 @@ recently. For posts, a match is the whole term found in the text, the newest fir
 
 **Responses.** What replies to a post is followed down through the replies that are
 indexed, 100 deep and 5,000 posts at most. A post indexed before the provider kept
-what it replies to says so once it is looked at again, within a week, and a server's
-backfill has no reposts in it, so only reposts made since are known.
+what it replies to says so once it is looked at again, within a week. A server's
+backfill has reposts in it only if the server puts them there, as Eunha does while
+`post_responses` is on; of any other, only reposts made since are known.
 
 ## Tests
 
