@@ -154,9 +154,19 @@ struct Claim {
 /// the host until [`release`], or longer than a fetch can take.
 async fn claim(app: &App) -> sqlx::Result<Option<Claim>> {
     let mut tx = app.db.begin().await?;
-    // Locking the host keeps two workers from asking it at once.
+    // Locking the host keeps two workers from asking it at once. `queued` steps
+    // through the index from one host to the next, since nearly every host known
+    // has nothing queued, and idle workers ask this all the time.
     let claimed: Option<Claim> = sqlx::query_as(
-        "SELECT q.uri, q.host, q.generation, q.attempts, q.awaits FROM hosts h
+        "WITH RECURSIVE queued AS (
+            (SELECT host FROM fetch_queue ORDER BY host LIMIT 1)
+            UNION ALL
+            SELECT (SELECT f.host FROM fetch_queue f WHERE f.host > queued.host
+                     ORDER BY f.host LIMIT 1)
+              FROM queued WHERE queued.host IS NOT NULL
+         )
+         SELECT q.uri, q.host, q.generation, q.attempts, q.awaits
+           FROM queued JOIN hosts h ON h.host = queued.host
           CROSS JOIN LATERAL (
                 SELECT uri, host, priority, generation, attempts, awaits, due_at
                   FROM fetch_queue f WHERE f.host = h.host AND f.due_at <= now()
